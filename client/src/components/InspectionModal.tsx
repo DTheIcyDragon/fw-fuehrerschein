@@ -1,13 +1,28 @@
-import React, { useEffect, useState } from 'react';
-import { CheckCircle2, ClipboardCheck, Search, ShieldAlert, XCircle } from 'lucide-react';
-import type { EvaluatedMember, InspectionResult } from '@shared/types';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  formatDateDe,
-  getTodayIsoDate,
-  LICENSE_CLASS_SHORT_LABELS,
-} from '@shared/licenseRules';
+  AlertTriangle,
+  CheckCircle2,
+  ClipboardCheck,
+  Search,
+  ShieldAlert,
+  XCircle,
+} from 'lucide-react';
+import type {
+  EvaluatedMember,
+  InspectionLicenseRenewal,
+  InspectionResult,
+  LicenseClass,
+} from '@shared/types';
+import { getTodayIsoDate, LICENSE_CLASS_SHORT_LABELS } from '@shared/licenseRules';
 import { api, ApiError } from '../api';
 import { useToast } from '../contexts/ToastContext';
+import {
+  buildInitialExpiryDrafts,
+  CARD_RENEWAL_MONTHS,
+  computeExtendedExpiry,
+  ExpiryRenewalSection,
+  LICENSE_RENEWAL_MONTHS,
+} from './ExpiryRenewalSection';
 import { ModalShell } from './ModalShell';
 
 interface InspectionModalProps {
@@ -37,8 +52,13 @@ export function InspectionModal({
   const [checkedEuCard, setCheckedEuCard] = useState(true);
   const [checkedFwLicense, setCheckedFwLicense] = useState(false);
   const [checkedRestrictions, setCheckedRestrictions] = useState(false);
+  const [licenseExpiryDrafts, setLicenseExpiryDrafts] = useState<
+    Partial<Record<LicenseClass, string>>
+  >({});
+  const [cardExpiryDraft, setCardExpiryDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const initializedMemberIdRef = useRef<number | null>(null);
 
   const sourceMembers = fetchedMembers ?? members;
   const selectableMembers = sourceMembers.filter(
@@ -86,7 +106,14 @@ export function InspectionModal({
   }, [open, initialMemberId, loadAllActive, members]);
 
   useEffect(() => {
-    if (!open || !selectedMember) return;
+    if (!open) {
+      initializedMemberIdRef.current = null;
+      return;
+    }
+    if (!selectedMember) return;
+    if (initializedMemberIdRef.current === selectedMember.id) return;
+    initializedMemberIdRef.current = selectedMember.id;
+
     const hasFw = selectedMember.licenses.some(
       (l) => l.license_class === 'FW_475' || l.license_class === 'FW_750',
     );
@@ -95,7 +122,67 @@ export function InspectionModal({
       selectedMember.licenses.some((l) => l.key_numbers.length > 0);
     setCheckedFwLicense(hasFw);
     setCheckedRestrictions(hasRestrictions);
+
+    const initial = buildInitialExpiryDrafts(selectedMember);
+    setLicenseExpiryDrafts(initial.licenseExpiryDrafts);
+    setCardExpiryDraft(initial.cardExpiryDraft);
   }, [open, selectedMember]);
+
+  const expiringLicenses = selectedMember
+    ? selectedMember.licenses.filter((l) => Boolean(l.expires_at))
+    : [];
+  const unexpiringLicenses = selectedMember
+    ? selectedMember.licenses.filter((l) => !l.expires_at)
+    : [];
+  const hasExpiringCard = Boolean(selectedMember?.card_expires_at);
+
+  const pendingLicenseRenewals: InspectionLicenseRenewal[] = expiringLicenses
+    .filter((l) => {
+      const draft = licenseExpiryDrafts[l.license_class];
+      return Boolean(draft && draft !== l.expires_at);
+    })
+    .map((l) => ({
+      license_class: l.license_class,
+      expires_at: licenseExpiryDrafts[l.license_class]!,
+    }));
+
+  const pendingCardRenewal =
+    hasExpiringCard && cardExpiryDraft && cardExpiryDraft !== selectedMember?.card_expires_at
+      ? cardExpiryDraft
+      : null;
+
+  const pendingRenewalCount = pendingLicenseRenewals.length + (pendingCardRenewal ? 1 : 0);
+
+  const extendLicenseClass = (cls: LicenseClass) => {
+    setLicenseExpiryDrafts((prev) => ({
+      ...prev,
+      [cls]: computeExtendedExpiry(prev[cls], LICENSE_RENEWAL_MONTHS),
+    }));
+  };
+
+  const extendAllExpiringClasses = () => {
+    setLicenseExpiryDrafts((prev) => {
+      const next = { ...prev };
+      for (const lic of expiringLicenses) {
+        next[lic.license_class] = computeExtendedExpiry(
+          next[lic.license_class] ?? lic.expires_at,
+          LICENSE_RENEWAL_MONTHS,
+        );
+      }
+      return next;
+    });
+  };
+
+  const extendCardExpiry = () => {
+    setCardExpiryDraft((prev) => computeExtendedExpiry(prev, CARD_RENEWAL_MONTHS));
+  };
+
+  const resetRenewals = () => {
+    if (!selectedMember) return;
+    const initial = buildInitialExpiryDrafts(selectedMember);
+    setLicenseExpiryDrafts(initial.licenseExpiryDrafts);
+    setCardExpiryDraft(initial.cardExpiryDraft);
+  };
 
   const q = memberSearch.trim().toLowerCase();
   const filteredMembers = q
@@ -129,8 +216,15 @@ export function InspectionModal({
         checked_eu_card: checkedEuCard,
         checked_fw_license: checkedFwLicense,
         checked_restrictions: checkedRestrictions,
+        ...(pendingLicenseRenewals.length > 0 ? { license_renewals: pendingLicenseRenewals } : {}),
+        ...(pendingCardRenewal ? { card_expires_at: pendingCardRenewal } : {}),
       });
-      showToast('Führerscheinkontrolle gespeichert.', 'success');
+      showToast(
+        pendingRenewalCount > 0
+          ? 'Führerscheinkontrolle & Verlängerung gespeichert.'
+          : 'Führerscheinkontrolle gespeichert.',
+        'success',
+      );
       onSaved();
       onClose();
     } catch (err) {
@@ -158,7 +252,11 @@ export function InspectionModal({
             className="btn-primary"
             disabled={saving}
           >
-            {saving ? 'Speichert…' : 'Kontrolle speichern'}
+            {saving
+              ? 'Speichert…'
+              : pendingRenewalCount > 0
+                ? 'Kontrolle & Verlängerung speichern'
+                : 'Kontrolle speichern'}
           </button>
         </>
       }
@@ -236,28 +334,50 @@ export function InspectionModal({
                 <span className="text-slate-500 dark:text-slate-400">FS-Nummer: </span>
                 <strong className="font-mono">{selectedMember.license_number || '–'}</strong>
               </div>
-              <div>
-                <span className="text-slate-500 dark:text-slate-400">Karten-Ablauf (4b): </span>
-                <strong>{formatDateDe(selectedMember.card_expires_at)}</strong>
-              </div>
-            </div>
-
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {selectedMember.licenses.length === 0 ? (
-                <span className="text-slate-400">Keine Klassen eingetragen</span>
-              ) : (
-                selectedMember.licenses.map((l) => (
-                  <span
-                    key={l.license_class}
-                    className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                  >
-                    {LICENSE_CLASS_SHORT_LABELS[l.license_class]}
-                    {l.expires_at ? ` (bis ${formatDateDe(l.expires_at)})` : ' (unbefristet)'}
-                    {l.key_numbers.length > 0 ? ` · SZ ${l.key_numbers.join(',')}` : ''}
-                  </span>
-                ))
+              {!hasExpiringCard && (
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">Karten-Ablauf (4b): </span>
+                  <strong>–</strong>
+                </div>
               )}
             </div>
+
+            {/* Befristete Klassen & EU-Karte (4b) direkt verlängerbar */}
+            <ExpiryRenewalSection
+              member={selectedMember}
+              expiringLicenses={expiringLicenses}
+              hasExpiringCard={hasExpiringCard}
+              licenseExpiryDrafts={licenseExpiryDrafts}
+              cardExpiryDraft={cardExpiryDraft}
+              pendingRenewalCount={pendingRenewalCount}
+              onLicenseDraftChange={(cls, value) =>
+                setLicenseExpiryDrafts((prev) => ({ ...prev, [cls]: value }))
+              }
+              onCardDraftChange={setCardExpiryDraft}
+              onExtendLicense={extendLicenseClass}
+              onExtendAllLicenses={extendAllExpiringClasses}
+              onExtendCard={extendCardExpiry}
+              onReset={resetRenewals}
+            />
+
+            {/* Unbefristete Klassen */}
+            {(selectedMember.licenses.length === 0 || unexpiringLicenses.length > 0) && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {selectedMember.licenses.length === 0 ? (
+                  <span className="text-slate-400">Keine Klassen eingetragen</span>
+                ) : (
+                  unexpiringLicenses.map((l) => (
+                    <span
+                      key={l.license_class}
+                      className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      {LICENSE_CLASS_SHORT_LABELS[l.license_class]} (unbefristet)
+                      {l.key_numbers.length > 0 ? ` · SZ ${l.key_numbers.join(',')}` : ''}
+                    </span>
+                  ))
+                )}
+              </div>
+            )}
 
             {selectedMember.global_key_numbers.length > 0 && (
               <p className="mt-2 flex items-center gap-1 text-amber-800 dark:text-amber-300">
@@ -348,6 +468,19 @@ export function InspectionModal({
               <span>Beanstandung / Mangel</span>
             </button>
           </div>
+          {result === 'issue' && pendingRenewalCount > 0 && (
+            <div className="mt-2 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                Hinweis: Trotz gewählter Beanstandung{' '}
+                {pendingRenewalCount === 1
+                  ? 'wird 1 geändertes Ablaufdatum'
+                  : `werden ${pendingRenewalCount} geänderte Ablaufdaten`}{' '}
+                beim Speichern übernommen. Falls keine Änderung erfolgen soll, nutzen Sie oben
+                „Zurücksetzen“.
+              </span>
+            </div>
+          )}
         </div>
 
         <div>

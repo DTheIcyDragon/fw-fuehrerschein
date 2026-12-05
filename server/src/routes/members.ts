@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import {
-  ALL_LICENSE_CLASSES,
   getTodayIsoDate,
+  isLicenseClass,
   isValidIsoDate,
 } from '../../../shared/licenseRules.js';
 import type { LicenseClass, MemberStatus } from '../../../shared/types.js';
@@ -10,7 +10,6 @@ import { type AuthRequest, requireAuth, requireRole } from '../middleware/auth.j
 import type { EvaluationService } from '../services/evaluation.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
 
-const VALID_CLASSES = new Set<string>(ALL_LICENSE_CLASSES);
 const VALID_STATUSES = new Set<MemberStatus>(['active', 'inactive', 'archived']);
 
 function cleanOptionalText(val: unknown): string | null {
@@ -54,10 +53,10 @@ function normalizeLicenses(raw: unknown): NormalizedLicense[] {
     }
     const obj = item as Record<string, unknown>;
     const lc = String(obj.license_class ?? '').trim();
-    if (!VALID_CLASSES.has(lc)) {
+    if (!isLicenseClass(lc)) {
       throw new HttpError(400, `Unbekannte Führerscheinklasse: ${lc}`);
     }
-    const licenseClass = lc as LicenseClass;
+    const licenseClass = lc;
     const issuedAt = cleanOptionalDate(obj.issued_at, `Erteilungsdatum (${lc})`);
     const expiresAt = cleanOptionalDate(obj.expires_at, `Ablaufdatum (${lc})`);
     if (issuedAt && expiresAt && issuedAt > expiresAt) {

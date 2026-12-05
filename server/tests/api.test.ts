@@ -1301,4 +1301,243 @@ test('End-to-End API: Auth/Roles, Members/Licenses/Inspections/Vehicles, CSV, PD
     assert.equal(driverMap.get(fwNoBRes.data.id)?.status, 'red');
     assert.equal(driverMap.get(noInspRes.data.id)?.status, 'red');
   });
+
+  // =========================================================================
+  // 10. Führerschein-Verlängerung direkt bei der Kontrolle
+  // =========================================================================
+  await t.test('10. Führerschein-Verlängerung direkt bei der Kontrolle', async () => {
+    const expiredDate = addMonthsIso(today, -1);
+    const oldCardExpiry = addMonthsIso(today, 2);
+    const issuedDate = addMonthsIso(today, -60);
+    const renewedClassDate = addMonthsIso(expiredDate, 60);
+    const renewedCardDate = addMonthsIso(oldCardExpiry, 180);
+
+    const createRes = await adminClient.json<EvaluatedMember>('POST', '/api/members', {
+      first_name: 'Greta',
+      last_name: 'Verlaengerung',
+      unit: 'Löschzug 1',
+      status: 'active',
+      card_issued_at: issuedDate,
+      card_expires_at: oldCardExpiry,
+      licenses: [
+        { license_class: 'B', issued_at: issuedDate, expires_at: null, key_numbers: [] },
+        { license_class: 'C', issued_at: issuedDate, expires_at: expiredDate, key_numbers: [] },
+        { license_class: 'CE', issued_at: issuedDate, expires_at: expiredDate, key_numbers: [] },
+      ],
+    });
+    assert.equal(createRes.status, 201);
+    const targetId = createRes.data.id;
+    assert.equal(createRes.data.evaluation.overallStatus, 'red');
+
+    // Validierung: unbefristete Klasse darf nicht verlängert werden
+    const invalidUnexpiring = await inspectorClient.json<{ error: string }>(
+      'POST',
+      '/api/inspections',
+      {
+        member_id: targetId,
+        inspected_at: today,
+        result: 'ok',
+        license_renewals: [{ license_class: 'B', expires_at: renewedClassDate }],
+      },
+    );
+    assert.equal(invalidUnexpiring.status, 400);
+
+    // Validierung: Ablaufdatum vor Erteilungsdatum -> 400, keine Kontrolle & keine Teiländerung
+    const invalidBeforeIssued = await inspectorClient.json<{ error: string }>(
+      'POST',
+      '/api/inspections',
+      {
+        member_id: targetId,
+        inspected_at: today,
+        result: 'ok',
+        license_renewals: [
+          { license_class: 'C', expires_at: renewedClassDate },
+          { license_class: 'CE', expires_at: addMonthsIso(issuedDate, -12) },
+        ],
+      },
+    );
+    assert.equal(invalidBeforeIssued.status, 400);
+
+    const afterFailed = await adminClient.json<EvaluatedMember>('GET', `/api/members/${targetId}`);
+    assert.equal(afterFailed.status, 200);
+    assert.equal(afterFailed.data.last_inspection, null);
+    assert.equal(
+      afterFailed.data.licenses.find((l) => l.license_class === 'C')?.expires_at,
+      expiredDate,
+    );
+
+    // Erfolgreiche Kontrolle inkl. Verlängerung von C, CE und EU-Karte (4b)
+    const renewInspRes = await inspectorClient.json<Inspection>('POST', '/api/inspections', {
+      member_id: targetId,
+      inspected_at: today,
+      result: 'ok',
+      notes: 'Neuer Führerschein beim Dienstabend vorgelegt',
+      checked_eu_card: true,
+      checked_restrictions: true,
+      license_renewals: [
+        { license_class: 'C', expires_at: renewedClassDate },
+        { license_class: 'CE', expires_at: renewedClassDate },
+      ],
+      card_expires_at: renewedCardDate,
+    });
+    assert.equal(renewInspRes.status, 201);
+    assert.ok(renewInspRes.data.notes?.includes('Neuer Führerschein beim Dienstabend vorgelegt'));
+    assert.ok(renewInspRes.data.notes?.includes('Verlängert:'));
+    assert.ok(renewInspRes.data.notes?.includes('C ('));
+    assert.ok(renewInspRes.data.notes?.includes('CE ('));
+    assert.ok(renewInspRes.data.notes?.includes('EU-Karte 4b ('));
+
+    // Mitglied hat aktualisierte Ablaufdaten & grüne Ampel
+    const afterRenew = await adminClient.json<EvaluatedMember>('GET', `/api/members/${targetId}`);
+    assert.equal(afterRenew.status, 200);
+    assert.equal(afterRenew.data.card_expires_at, renewedCardDate);
+    assert.equal(
+      afterRenew.data.licenses.find((l) => l.license_class === 'C')?.expires_at,
+      renewedClassDate,
+    );
+    assert.equal(
+      afterRenew.data.licenses.find((l) => l.license_class === 'CE')?.expires_at,
+      renewedClassDate,
+    );
+    assert.equal(afterRenew.data.evaluation.overallStatus, 'green');
+
+    // Audit-Log enthält renew_licenses und create_inspection mit renewals
+    const auditRes = await adminClient.json<AuditLogEntry[]>('GET', '/api/inspections/audit');
+    assert.equal(auditRes.status, 200);
+    const renewAudit = auditRes.data.find(
+      (e) => e.action === 'renew_licenses' && e.entity_type === 'member' && e.entity_id === targetId,
+    );
+    assert.ok(renewAudit, 'Audit-Log-Eintrag renew_licenses erwartet');
+    const details = JSON.parse(renewAudit.details_json ?? '{}') as {
+      inspection_id?: number;
+      renewals?: Array<{ target: string; old_expires_at: string; new_expires_at: string }>;
+    };
+    assert.equal(details.inspection_id, renewInspRes.data.id);
+    assert.equal(details.renewals?.length, 3);
+
+    // No-Op: identisches Ablaufdatum -> kein Vermerk in notes & kein renew_licenses-Audit-Eintrag
+    const noopInspRes = await inspectorClient.json<Inspection>('POST', '/api/inspections', {
+      member_id: targetId,
+      inspected_at: today,
+      result: 'ok',
+      notes: 'Nur reguläre Sichtprüfung',
+      license_renewals: [{ license_class: 'C', expires_at: renewedClassDate }],
+      card_expires_at: renewedCardDate,
+    });
+    assert.equal(noopInspRes.status, 201);
+    assert.equal(noopInspRes.data.notes, 'Nur reguläre Sichtprüfung');
+
+    const auditAfterNoop = await adminClient.json<AuditLogEntry[]>('GET', '/api/inspections/audit');
+    assert.equal(auditAfterNoop.status, 200);
+    const noopRenewalAudit = auditAfterNoop.data.find((e) => {
+      if (e.action !== 'renew_licenses' && e.action !== 'adjust_license_expiry') return false;
+      const d = JSON.parse(e.details_json ?? '{}') as { inspection_id?: number };
+      return d.inspection_id === noopInspRes.data.id;
+    });
+    assert.equal(noopRenewalAudit, undefined);
+
+    // Anpassung nach unten (Korrektur) -> "Ablaufdatum angepasst:" statt "Verlängert:" + adjust_license_expiry
+    const shortenedDate = addMonthsIso(renewedClassDate, -12);
+    const adjustInspRes = await inspectorClient.json<Inspection>('POST', '/api/inspections', {
+      member_id: targetId,
+      inspected_at: today,
+      result: 'ok',
+      license_renewals: [{ license_class: 'C', expires_at: shortenedDate }],
+    });
+    assert.equal(adjustInspRes.status, 201);
+    assert.ok(adjustInspRes.data.notes?.includes('Ablaufdatum angepasst:'));
+    assert.ok(!adjustInspRes.data.notes?.includes('Verlängert:'));
+
+    const auditAfterAdjust = await adminClient.json<AuditLogEntry[]>('GET', '/api/inspections/audit');
+    assert.equal(auditAfterAdjust.status, 200);
+    const adjustAudit = auditAfterAdjust.data.find((e) => {
+      if (e.action !== 'adjust_license_expiry') return false;
+      const d = JSON.parse(e.details_json ?? '{}') as { inspection_id?: number };
+      return d.inspection_id === adjustInspRes.data.id;
+    });
+    assert.ok(adjustAudit, 'Audit-Log-Eintrag adjust_license_expiry erwartet');
+
+    // Zusätzliche Validierungsfälle (alle -> 400)
+    const invalidCases: Array<{ label: string; body: Record<string, unknown> }> = [
+      {
+        label: 'license_renewals kein Array',
+        body: { member_id: targetId, inspected_at: today, result: 'ok', license_renewals: 'C' },
+      },
+      {
+        label: 'unbekannte Klasse',
+        body: {
+          member_id: targetId,
+          inspected_at: today,
+          result: 'ok',
+          license_renewals: [{ license_class: 'XYZ', expires_at: renewedClassDate }],
+        },
+      },
+      {
+        label: 'ungültiges Datumsformat',
+        body: {
+          member_id: targetId,
+          inspected_at: today,
+          result: 'ok',
+          license_renewals: [{ license_class: 'C', expires_at: '2027-99-99' }],
+        },
+      },
+      {
+        label: 'nicht besessene Klasse',
+        body: {
+          member_id: targetId,
+          inspected_at: today,
+          result: 'ok',
+          license_renewals: [{ license_class: 'D', expires_at: renewedClassDate }],
+        },
+      },
+      {
+        label: 'doppelte Klasse im Array',
+        body: {
+          member_id: targetId,
+          inspected_at: today,
+          result: 'ok',
+          license_renewals: [
+            { license_class: 'C', expires_at: renewedClassDate },
+            { license_class: 'C', expires_at: addMonthsIso(renewedClassDate, 12) },
+          ],
+        },
+      },
+      {
+        label: 'leeres card_expires_at',
+        body: { member_id: targetId, inspected_at: today, result: 'ok', card_expires_at: '' },
+      },
+      {
+        label: 'card_expires_at vor card_issued_at',
+        body: {
+          member_id: targetId,
+          inspected_at: today,
+          result: 'ok',
+          card_expires_at: addMonthsIso(issuedDate, -1),
+        },
+      },
+    ];
+
+    for (const tc of invalidCases) {
+      const res = await inspectorClient.json<{ error: string }>('POST', '/api/inspections', tc.body);
+      assert.equal(res.status, 400, `Erwartet HTTP 400 für Fall: ${tc.label}`);
+    }
+
+    // card_expires_at bei Mitglied ohne hinterlegtes card_expires_at -> 400
+    const noCardRes = await adminClient.json<EvaluatedMember>('POST', '/api/members', {
+      first_name: 'Hannes',
+      last_name: 'OhneKarte',
+      unit: 'Löschzug 1',
+      status: 'active',
+      card_expires_at: null,
+      licenses: [{ license_class: 'B', issued_at: issuedDate, expires_at: null, key_numbers: [] }],
+    });
+    assert.equal(noCardRes.status, 201);
+    const invalidNoCard = await inspectorClient.json<{ error: string }>('POST', '/api/inspections', {
+      member_id: noCardRes.data.id,
+      inspected_at: today,
+      result: 'ok',
+      card_expires_at: renewedCardDate,
+    });
+    assert.equal(invalidNoCard.status, 400);
+  });
 });
