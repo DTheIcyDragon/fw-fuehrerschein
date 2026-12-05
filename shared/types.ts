@@ -133,6 +133,11 @@ export interface Inspection {
   member_unit?: string | null;
 }
 
+export interface InspectionLicenseRenewal {
+  license_class: LicenseClass;
+  expires_at: string;
+}
+
 export interface Vehicle {
   id: number;
   name: string;

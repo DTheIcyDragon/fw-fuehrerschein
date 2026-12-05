@@ -5,6 +5,7 @@ import type {
   EvaluatedVehicle,
   FederalStateCode,
   Inspection,
+  InspectionLicenseRenewal,
   InspectionResult,
   LicenseClass,
   MailProvider,
@@ -301,6 +302,8 @@ export const api = {
     checked_eu_card?: boolean;
     checked_fw_license?: boolean;
     checked_restrictions?: boolean;
+    license_renewals?: InspectionLicenseRenewal[];
+    card_expires_at?: string;
   }) =>
     request<Inspection>('/api/inspections', {
       method: 'POST',

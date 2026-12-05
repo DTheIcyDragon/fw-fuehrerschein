@@ -1,14 +1,40 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, ClipboardCheck, Search, ShieldAlert, XCircle } from 'lucide-react';
-import type { EvaluatedMember, InspectionResult } from '@shared/types';
 import {
+  CalendarPlus,
+  CheckCircle2,
+  ClipboardCheck,
+  RotateCcw,
+  Search,
+  ShieldAlert,
+  XCircle,
+} from 'lucide-react';
+import type {
+  EvaluatedMember,
+  InspectionLicenseRenewal,
+  InspectionResult,
+  LicenseClass,
+  TrafficLight,
+} from '@shared/types';
+import {
+  addMonthsIso,
   formatDateDe,
   getTodayIsoDate,
+  isValidIsoDate,
   LICENSE_CLASS_SHORT_LABELS,
 } from '@shared/licenseRules';
 import { api, ApiError } from '../api';
 import { useToast } from '../contexts/ToastContext';
 import { ModalShell } from './ModalShell';
+
+function expiryBadgeClass(status: TrafficLight): string {
+  if (status === 'red') {
+    return 'bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+  }
+  if (status === 'yellow') {
+    return 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
+  }
+  return 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+}
 
 interface InspectionModalProps {
   open: boolean;
@@ -37,6 +63,10 @@ export function InspectionModal({
   const [checkedEuCard, setCheckedEuCard] = useState(true);
   const [checkedFwLicense, setCheckedFwLicense] = useState(false);
   const [checkedRestrictions, setCheckedRestrictions] = useState(false);
+  const [licenseExpiryDrafts, setLicenseExpiryDrafts] = useState<
+    Partial<Record<LicenseClass, string>>
+  >({});
+  const [cardExpiryDraft, setCardExpiryDraft] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -95,7 +125,78 @@ export function InspectionModal({
       selectedMember.licenses.some((l) => l.key_numbers.length > 0);
     setCheckedFwLicense(hasFw);
     setCheckedRestrictions(hasRestrictions);
+
+    const nextDrafts: Partial<Record<LicenseClass, string>> = {};
+    for (const lic of selectedMember.licenses) {
+      if (lic.expires_at) {
+        nextDrafts[lic.license_class] = lic.expires_at;
+      }
+    }
+    setLicenseExpiryDrafts(nextDrafts);
+    setCardExpiryDraft(selectedMember.card_expires_at ?? '');
   }, [open, selectedMember]);
+
+  const expiringLicenses = selectedMember
+    ? selectedMember.licenses.filter((l) => Boolean(l.expires_at))
+    : [];
+  const unexpiringLicenses = selectedMember
+    ? selectedMember.licenses.filter((l) => !l.expires_at)
+    : [];
+  const hasExpiringCard = Boolean(selectedMember?.card_expires_at);
+
+  const pendingLicenseRenewals: InspectionLicenseRenewal[] = expiringLicenses
+    .filter((l) => {
+      const draft = licenseExpiryDrafts[l.license_class];
+      return Boolean(draft && draft !== l.expires_at);
+    })
+    .map((l) => ({
+      license_class: l.license_class,
+      expires_at: licenseExpiryDrafts[l.license_class]!,
+    }));
+
+  const pendingCardRenewal =
+    hasExpiringCard && cardExpiryDraft && cardExpiryDraft !== selectedMember?.card_expires_at
+      ? cardExpiryDraft
+      : null;
+
+  const pendingRenewalCount = pendingLicenseRenewals.length + (pendingCardRenewal ? 1 : 0);
+
+  const extendLicenseClass = (cls: LicenseClass, months: number) => {
+    setLicenseExpiryDrafts((prev) => {
+      const current = prev[cls];
+      const base = isValidIsoDate(current) ? current : getTodayIsoDate();
+      return { ...prev, [cls]: addMonthsIso(base, months) };
+    });
+  };
+
+  const extendAllExpiringClasses = () => {
+    setLicenseExpiryDrafts((prev) => {
+      const next = { ...prev };
+      for (const lic of expiringLicenses) {
+        const current = next[lic.license_class] ?? lic.expires_at;
+        const base = isValidIsoDate(current) ? current : getTodayIsoDate();
+        next[lic.license_class] = addMonthsIso(base, 60);
+      }
+      return next;
+    });
+  };
+
+  const extendCardExpiry = (months: number) => {
+    const base = isValidIsoDate(cardExpiryDraft) ? cardExpiryDraft : getTodayIsoDate();
+    setCardExpiryDraft(addMonthsIso(base, months));
+  };
+
+  const resetRenewals = () => {
+    if (!selectedMember) return;
+    const nextDrafts: Partial<Record<LicenseClass, string>> = {};
+    for (const lic of selectedMember.licenses) {
+      if (lic.expires_at) {
+        nextDrafts[lic.license_class] = lic.expires_at;
+      }
+    }
+    setLicenseExpiryDrafts(nextDrafts);
+    setCardExpiryDraft(selectedMember.card_expires_at ?? '');
+  };
 
   const q = memberSearch.trim().toLowerCase();
   const filteredMembers = q
@@ -129,8 +230,15 @@ export function InspectionModal({
         checked_eu_card: checkedEuCard,
         checked_fw_license: checkedFwLicense,
         checked_restrictions: checkedRestrictions,
+        ...(pendingLicenseRenewals.length > 0 ? { license_renewals: pendingLicenseRenewals } : {}),
+        ...(pendingCardRenewal ? { card_expires_at: pendingCardRenewal } : {}),
       });
-      showToast('Führerscheinkontrolle gespeichert.', 'success');
+      showToast(
+        pendingRenewalCount > 0
+          ? 'Führerscheinkontrolle & Verlängerung gespeichert.'
+          : 'Führerscheinkontrolle gespeichert.',
+        'success',
+      );
       onSaved();
       onClose();
     } catch (err) {
@@ -158,7 +266,11 @@ export function InspectionModal({
             className="btn-primary"
             disabled={saving}
           >
-            {saving ? 'Speichert…' : 'Kontrolle speichern'}
+            {saving
+              ? 'Speichert…'
+              : pendingRenewalCount > 0
+                ? 'Kontrolle & Verlängerung speichern'
+                : 'Kontrolle speichern'}
           </button>
         </>
       }
@@ -236,23 +348,184 @@ export function InspectionModal({
                 <span className="text-slate-500 dark:text-slate-400">FS-Nummer: </span>
                 <strong className="font-mono">{selectedMember.license_number || '–'}</strong>
               </div>
-              <div>
-                <span className="text-slate-500 dark:text-slate-400">Karten-Ablauf (4b): </span>
-                <strong>{formatDateDe(selectedMember.card_expires_at)}</strong>
-              </div>
+              {!hasExpiringCard && (
+                <div>
+                  <span className="text-slate-500 dark:text-slate-400">Karten-Ablauf (4b): </span>
+                  <strong>–</strong>
+                </div>
+              )}
             </div>
 
-            <div className="mt-2 flex flex-wrap gap-1.5">
+            {/* Befristete Klassen & EU-Karte (4b) direkt verlängerbar */}
+            {(expiringLicenses.length > 0 || hasExpiringCard) && (
+              <div className="mt-3 space-y-2 border-t border-slate-200 pt-2.5 dark:border-slate-700/80">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    Befristete Führerscheine verlängern
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {expiringLicenses.length >= 2 && (
+                      <button
+                        type="button"
+                        onClick={extendAllExpiringClasses}
+                        title="Alle befristeten Klassen um 5 Jahre verlängern"
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <CalendarPlus className="h-3 w-3 text-fire-600" />
+                        <span>Alle +5 J.</span>
+                      </button>
+                    )}
+                    {pendingRenewalCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={resetRenewals}
+                        title="Geänderte Ablaufdaten zurücksetzen"
+                        className="inline-flex min-h-[28px] items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        <span>Zurücksetzen</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  {expiringLicenses.map((l) => {
+                    const draft = licenseExpiryDrafts[l.license_class] ?? l.expires_at ?? '';
+                    const isChanged = Boolean(draft && draft !== l.expires_at);
+                    const evalLic = selectedMember.evaluation.licenses.find(
+                      (el) => el.license_class === l.license_class,
+                    );
+                    return (
+                      <div
+                        key={l.license_class}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                          isChanged
+                            ? 'border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30'
+                            : 'border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            {LICENSE_CLASS_SHORT_LABELS[l.license_class]}
+                          </span>
+                          {l.key_numbers.length > 0 && (
+                            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                              SZ {l.key_numbers.join(',')}
+                            </span>
+                          )}
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                              isChanged
+                                ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/70 dark:text-emerald-200'
+                                : expiryBadgeClass(evalLic?.status ?? 'green')
+                            }`}
+                          >
+                            {isChanged
+                              ? `neu: ${formatDateDe(draft)}`
+                              : `bis ${formatDateDe(l.expires_at)}`}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="date"
+                            aria-label={`Ablaufdatum Klasse ${LICENSE_CLASS_SHORT_LABELS[l.license_class]}`}
+                            className="input-field !min-h-[32px] !w-auto !px-2 !py-1 text-xs"
+                            value={draft}
+                            onChange={(e) =>
+                              setLicenseExpiryDrafts((prev) => ({
+                                ...prev,
+                                [l.license_class]: e.target.value,
+                              }))
+                            }
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => extendLicenseClass(l.license_class, 60)}
+                            title={`Klasse ${LICENSE_CLASS_SHORT_LABELS[l.license_class]} um 5 Jahre verlängern`}
+                            className="btn-secondary !min-h-[32px] shrink-0 !px-2 !py-1 text-xs"
+                          >
+                            <CalendarPlus className="h-3.5 w-3.5" />
+                            <span>+5 J.</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {hasExpiringCard && (
+                    <div
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 ${
+                        pendingCardRenewal
+                          ? 'border-emerald-300 bg-emerald-50/70 dark:border-emerald-800 dark:bg-emerald-950/30'
+                          : 'border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold text-slate-900 dark:text-white">
+                          EU-Karte (4b)
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
+                            pendingCardRenewal
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/70 dark:text-emerald-200'
+                              : expiryBadgeClass(selectedMember.evaluation.cardStatus)
+                          }`}
+                        >
+                          {pendingCardRenewal
+                            ? `neu: ${formatDateDe(pendingCardRenewal)}`
+                            : `bis ${formatDateDe(selectedMember.card_expires_at)}`}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="date"
+                          aria-label="Ablaufdatum EU-Karte (4b)"
+                          className="input-field !min-h-[32px] !w-auto !px-2 !py-1 text-xs"
+                          value={cardExpiryDraft}
+                          onChange={(e) => setCardExpiryDraft(e.target.value)}
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => extendCardExpiry(180)}
+                          title="EU-Karte (4b) um 15 Jahre verlängern"
+                          className="btn-secondary !min-h-[32px] shrink-0 !px-2 !py-1 text-xs"
+                        >
+                          <CalendarPlus className="h-3.5 w-3.5" />
+                          <span>+15 J.</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {pendingRenewalCount > 0 && (
+                  <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    {pendingRenewalCount === 1
+                      ? '1 Ablaufdatum wird'
+                      : `${pendingRenewalCount} Ablaufdaten werden`}{' '}
+                    beim Speichern aktualisiert und automatisch im Prüfprotokoll &amp; Audit-Log
+                    vermerkt.
+                  </p>
+                )}
+              </div>
+            )}
+
+            {/* Unbefristete Klassen */}
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
               {selectedMember.licenses.length === 0 ? (
                 <span className="text-slate-400">Keine Klassen eingetragen</span>
               ) : (
-                selectedMember.licenses.map((l) => (
+                unexpiringLicenses.map((l) => (
                   <span
                     key={l.license_class}
                     className="rounded border border-slate-200 bg-white px-2 py-0.5 font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
                   >
-                    {LICENSE_CLASS_SHORT_LABELS[l.license_class]}
-                    {l.expires_at ? ` (bis ${formatDateDe(l.expires_at)})` : ' (unbefristet)'}
+                    {LICENSE_CLASS_SHORT_LABELS[l.license_class]} (unbefristet)
                     {l.key_numbers.length > 0 ? ` · SZ ${l.key_numbers.join(',')}` : ''}
                   </span>
                 ))

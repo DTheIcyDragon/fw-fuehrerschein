@@ -1,10 +1,23 @@
 import { Router } from 'express';
-import { getTodayIsoDate, isValidIsoDate } from '../../../shared/licenseRules.js';
-import type { AuditLogEntry, Inspection, InspectionResult } from '../../../shared/types.js';
+import {
+  ALL_LICENSE_CLASSES,
+  formatDateDe,
+  getTodayIsoDate,
+  isValidIsoDate,
+  LICENSE_CLASS_SHORT_LABELS,
+} from '../../../shared/licenseRules.js';
+import type {
+  AuditLogEntry,
+  Inspection,
+  InspectionResult,
+  LicenseClass,
+} from '../../../shared/types.js';
 import { type AppDatabase, writeAuditLog } from '../db/database.js';
 import { type AuthRequest, requireAuth, requireRole } from '../middleware/auth.js';
 import type { EvaluationService } from '../services/evaluation.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
+
+const VALID_CLASSES = new Set<string>(ALL_LICENSE_CLASSES);
 
 interface InspectionRowWithMember {
   id: number;
@@ -107,9 +120,18 @@ export function createInspectionsRouter(
       }
 
       const member = db
-        .prepare('SELECT id, first_name, last_name, unit FROM members WHERE id = ?')
+        .prepare(
+          'SELECT id, first_name, last_name, unit, card_issued_at, card_expires_at FROM members WHERE id = ?',
+        )
         .get(memberId) as
-        | { id: number; first_name: string; last_name: string; unit: string | null }
+        | {
+            id: number;
+            first_name: string;
+            last_name: string;
+            unit: string | null;
+            card_issued_at: string | null;
+            card_expires_at: string | null;
+          }
         | undefined;
       if (!member) {
         throw new HttpError(404, 'Kamerad nicht gefunden');
@@ -137,13 +159,168 @@ export function createInspectionsRouter(
       const checkedFwLicense = Boolean(body.checked_fw_license);
       const checkedRestrictions = Boolean(body.checked_restrictions);
 
+      // Optional: Verlängerungen befristeter Führerscheinklassen & EU-Karte (4b)
+      const appliedClassRenewals: Array<{
+        license_class: LicenseClass;
+        old_expires_at: string;
+        new_expires_at: string;
+      }> = [];
+
+      if (body.license_renewals !== undefined && body.license_renewals !== null) {
+        if (!Array.isArray(body.license_renewals)) {
+          throw new HttpError(400, 'license_renewals muss ein Array sein');
+        }
+        const existingLicenses = db
+          .prepare(
+            'SELECT license_class, issued_at, expires_at FROM member_licenses WHERE member_id = ?',
+          )
+          .all(memberId) as Array<{
+          license_class: LicenseClass;
+          issued_at: string | null;
+          expires_at: string | null;
+        }>;
+        const licByClass = new Map(existingLicenses.map((l) => [l.license_class, l]));
+        const deduped = new Map<LicenseClass, string>();
+
+        for (const item of body.license_renewals) {
+          if (!item || typeof item !== 'object') {
+            throw new HttpError(400, 'Ungültiger Verlängerungs-Eintrag');
+          }
+          const obj = item as Record<string, unknown>;
+          const lc = String(obj.license_class ?? '').trim();
+          if (!VALID_CLASSES.has(lc)) {
+            throw new HttpError(400, `Unbekannte Führerscheinklasse: ${lc}`);
+          }
+          const newExpiresAt = String(obj.expires_at ?? '').trim();
+          if (!isValidIsoDate(newExpiresAt)) {
+            throw new HttpError(
+              400,
+              `Ablaufdatum (${lc}) hat kein gültiges Datum (YYYY-MM-DD)`,
+            );
+          }
+          deduped.set(lc as LicenseClass, newExpiresAt);
+        }
+
+        for (const [licenseClass, newExpiresAt] of deduped.entries()) {
+          const existingLic = licByClass.get(licenseClass);
+          if (!existingLic) {
+            throw new HttpError(
+              400,
+              `Kamerad besitzt die Führerscheinklasse ${licenseClass} nicht`,
+            );
+          }
+          if (!existingLic.expires_at) {
+            throw new HttpError(
+              400,
+              `Klasse ${licenseClass} ist unbefristet und kann hier nicht verlängert werden`,
+            );
+          }
+          if (existingLic.issued_at && newExpiresAt < existingLic.issued_at) {
+            throw new HttpError(
+              400,
+              `Ablaufdatum darf nicht vor dem Erteilungsdatum liegen (Klasse ${licenseClass})`,
+            );
+          }
+          if (newExpiresAt !== existingLic.expires_at) {
+            appliedClassRenewals.push({
+              license_class: licenseClass,
+              old_expires_at: existingLic.expires_at,
+              new_expires_at: newExpiresAt,
+            });
+          }
+        }
+      }
+
+      let appliedCardRenewal: { old_expires_at: string; new_expires_at: string } | null = null;
+      if (body.card_expires_at !== undefined && body.card_expires_at !== null) {
+        const newCardExpiresAt = String(body.card_expires_at).trim();
+        if (newCardExpiresAt) {
+          if (!isValidIsoDate(newCardExpiresAt)) {
+            throw new HttpError(
+              400,
+              'Karten-Ablaufdatum hat kein gültiges Datum (YYYY-MM-DD)',
+            );
+          }
+          if (!member.card_expires_at) {
+            throw new HttpError(
+              400,
+              'Für diesen Kameraden ist kein Karten-Ablaufdatum hinterlegt',
+            );
+          }
+          if (member.card_issued_at && newCardExpiresAt < member.card_issued_at) {
+            throw new HttpError(
+              400,
+              'Karten-Ablaufdatum darf nicht vor dem Ausstellungsdatum liegen',
+            );
+          }
+          if (newCardExpiresAt !== member.card_expires_at) {
+            appliedCardRenewal = {
+              old_expires_at: member.card_expires_at,
+              new_expires_at: newCardExpiresAt,
+            };
+          }
+        }
+      }
+
+      const renewalAuditItems: Array<{
+        target: string;
+        old_expires_at: string;
+        new_expires_at: string;
+      }> = [];
+      const renewalNoteParts: string[] = [];
+
+      for (const r of appliedClassRenewals) {
+        renewalAuditItems.push({
+          target: r.license_class,
+          old_expires_at: r.old_expires_at,
+          new_expires_at: r.new_expires_at,
+        });
+        renewalNoteParts.push(
+          `${LICENSE_CLASS_SHORT_LABELS[r.license_class]} (${formatDateDe(r.old_expires_at)} → ${formatDateDe(r.new_expires_at)})`,
+        );
+      }
+      if (appliedCardRenewal) {
+        renewalAuditItems.push({
+          target: 'EU_CARD',
+          old_expires_at: appliedCardRenewal.old_expires_at,
+          new_expires_at: appliedCardRenewal.new_expires_at,
+        });
+        renewalNoteParts.push(
+          `EU-Karte 4b (${formatDateDe(appliedCardRenewal.old_expires_at)} → ${formatDateDe(appliedCardRenewal.new_expires_at)})`,
+        );
+      }
+
       const notesRaw = body.notes !== undefined && body.notes !== null ? String(body.notes).trim() : '';
-      const notes = notesRaw ? notesRaw : null;
+      const renewalSummary =
+        renewalNoteParts.length > 0 ? `Verlängert: ${renewalNoteParts.join(', ')}` : null;
+      const notes =
+        notesRaw && renewalSummary
+          ? `${notesRaw}\n${renewalSummary}`
+          : notesRaw || renewalSummary || null;
       const now = new Date().toISOString();
 
       let createdId = 0;
       db.exec('BEGIN IMMEDIATE');
       try {
+        if (appliedClassRenewals.length > 0) {
+          const updateLicStmt = db.prepare(
+            'UPDATE member_licenses SET expires_at = ? WHERE member_id = ? AND license_class = ?',
+          );
+          for (const r of appliedClassRenewals) {
+            updateLicStmt.run(r.new_expires_at, memberId, r.license_class);
+          }
+        }
+
+        if (appliedCardRenewal) {
+          db.prepare('UPDATE members SET card_expires_at = ?, updated_at = ? WHERE id = ?').run(
+            appliedCardRenewal.new_expires_at,
+            now,
+            memberId,
+          );
+        } else if (appliedClassRenewals.length > 0) {
+          db.prepare('UPDATE members SET updated_at = ? WHERE id = ?').run(now, memberId);
+        }
+
         const insertRes = db
           .prepare(`
             INSERT INTO inspections (
@@ -178,8 +355,23 @@ export function createInspectionsRouter(
             checked_eu_card: checkedEuCard,
             checked_fw_license: checkedFwLicense,
             checked_restrictions: checkedRestrictions,
+            ...(renewalAuditItems.length > 0 ? { renewals: renewalAuditItems } : {}),
           },
         });
+
+        if (renewalAuditItems.length > 0) {
+          writeAuditLog(db, {
+            actorUserId: req.user!.id,
+            actorName: req.user!.display_name,
+            action: 'renew_licenses',
+            entityType: 'member',
+            entityId: memberId,
+            details: {
+              inspection_id: createdId,
+              renewals: renewalAuditItems,
+            },
+          });
+        }
         db.exec('COMMIT');
       } catch (err) {
         db.exec('ROLLBACK');
