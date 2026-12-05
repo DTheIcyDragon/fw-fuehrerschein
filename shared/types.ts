@@ -138,6 +138,18 @@ export interface InspectionLicenseRenewal {
   expires_at: string;
 }
 
+export interface CreateInspectionInput {
+  member_id: number;
+  inspected_at: string;
+  result: InspectionResult;
+  notes: string | null;
+  checked_eu_card?: boolean;
+  checked_fw_license?: boolean;
+  checked_restrictions?: boolean;
+  license_renewals?: InspectionLicenseRenewal[];
+  card_expires_at?: string;
+}
+
 export interface Vehicle {
   id: number;
   name: string;

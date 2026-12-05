@@ -1,8 +1,8 @@
 import { Router } from 'express';
 import {
-  ALL_LICENSE_CLASSES,
   formatDateDe,
   getTodayIsoDate,
+  isLicenseClass,
   isValidIsoDate,
   LICENSE_CLASS_SHORT_LABELS,
 } from '../../../shared/licenseRules.js';
@@ -17,7 +17,170 @@ import { type AuthRequest, requireAuth, requireRole } from '../middleware/auth.j
 import type { EvaluationService } from '../services/evaluation.js';
 import { asyncHandler, HttpError } from '../utils/asyncHandler.js';
 
-const VALID_CLASSES = new Set<string>(ALL_LICENSE_CLASSES);
+interface MemberRenewalRow {
+  id: number;
+  first_name: string;
+  last_name: string;
+  unit: string | null;
+  card_issued_at: string | null;
+  card_expires_at: string | null;
+}
+
+interface MemberLicenseRow {
+  license_class: LicenseClass;
+  issued_at: string | null;
+  expires_at: string | null;
+}
+
+interface ParsedLicenseRenewal {
+  license_class: LicenseClass;
+  expires_at: string;
+}
+
+interface AppliedExpiryChange {
+  kind: 'license' | 'card';
+  target: string;
+  label: string;
+  license_class?: LicenseClass;
+  old_expires_at: string;
+  new_expires_at: string;
+  direction: 'extended' | 'adjusted';
+}
+
+function parseLicenseRenewalsInput(raw: unknown): ParsedLicenseRenewal[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw new HttpError(400, 'license_renewals muss ein Array sein');
+  }
+
+  const seen = new Set<LicenseClass>();
+  const parsed: ParsedLicenseRenewal[] = [];
+
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      throw new HttpError(400, 'Ungültiger Verlängerungs-Eintrag');
+    }
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.license_class !== 'string') {
+      throw new HttpError(400, 'license_class muss ein String sein');
+    }
+    const lc = obj.license_class.trim();
+    if (!isLicenseClass(lc)) {
+      throw new HttpError(400, `Unbekannte Führerscheinklasse: ${lc}`);
+    }
+    if (seen.has(lc)) {
+      throw new HttpError(400, `Doppelter Eintrag für Führerscheinklasse ${lc} in license_renewals`);
+    }
+    if (typeof obj.expires_at !== 'string') {
+      throw new HttpError(400, `Ablaufdatum (${lc}) hat kein gültiges Datum (YYYY-MM-DD)`);
+    }
+    const newExpiresAt = obj.expires_at.trim();
+    if (!isValidIsoDate(newExpiresAt)) {
+      throw new HttpError(400, `Ablaufdatum (${lc}) hat kein gültiges Datum (YYYY-MM-DD)`);
+    }
+    seen.add(lc);
+    parsed.push({ license_class: lc, expires_at: newExpiresAt });
+  }
+
+  return parsed;
+}
+
+function parseCardExpiryInput(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') {
+    throw new HttpError(400, 'Karten-Ablaufdatum hat kein gültiges Datum (YYYY-MM-DD)');
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || !isValidIsoDate(trimmed)) {
+    throw new HttpError(400, 'Karten-Ablaufdatum hat kein gültiges Datum (YYYY-MM-DD)');
+  }
+  return trimmed;
+}
+
+function resolveExpiryChanges(
+  member: MemberRenewalRow,
+  existingLicenses: MemberLicenseRow[],
+  parsedRenewals: ParsedLicenseRenewal[],
+  parsedCardExpiry: string | null,
+): AppliedExpiryChange[] {
+  const changes: AppliedExpiryChange[] = [];
+  const licByClass = new Map(existingLicenses.map((l) => [l.license_class, l]));
+
+  for (const item of parsedRenewals) {
+    const existingLic = licByClass.get(item.license_class);
+    if (!existingLic) {
+      throw new HttpError(
+        400,
+        `Kamerad besitzt die Führerscheinklasse ${item.license_class} nicht`,
+      );
+    }
+    if (!existingLic.expires_at) {
+      throw new HttpError(
+        400,
+        `Klasse ${item.license_class} ist unbefristet und kann hier nicht verlängert werden`,
+      );
+    }
+    if (existingLic.issued_at && item.expires_at < existingLic.issued_at) {
+      throw new HttpError(
+        400,
+        `Ablaufdatum darf nicht vor dem Erteilungsdatum liegen (Klasse ${item.license_class})`,
+      );
+    }
+    if (item.expires_at !== existingLic.expires_at) {
+      changes.push({
+        kind: 'license',
+        target: item.license_class,
+        label: LICENSE_CLASS_SHORT_LABELS[item.license_class],
+        license_class: item.license_class,
+        old_expires_at: existingLic.expires_at,
+        new_expires_at: item.expires_at,
+        direction: item.expires_at > existingLic.expires_at ? 'extended' : 'adjusted',
+      });
+    }
+  }
+
+  if (parsedCardExpiry !== null) {
+    if (!member.card_expires_at) {
+      throw new HttpError(400, 'Für diesen Kameraden ist kein Karten-Ablaufdatum hinterlegt');
+    }
+    if (member.card_issued_at && parsedCardExpiry < member.card_issued_at) {
+      throw new HttpError(
+        400,
+        'Karten-Ablaufdatum darf nicht vor dem Ausstellungsdatum liegen',
+      );
+    }
+    if (parsedCardExpiry !== member.card_expires_at) {
+      changes.push({
+        kind: 'card',
+        target: 'EU_CARD',
+        label: 'EU-Karte 4b',
+        old_expires_at: member.card_expires_at,
+        new_expires_at: parsedCardExpiry,
+        direction: parsedCardExpiry > member.card_expires_at ? 'extended' : 'adjusted',
+      });
+    }
+  }
+
+  return changes;
+}
+
+function formatExpiryChangesSummary(changes: AppliedExpiryChange[]): string | null {
+  if (changes.length === 0) return null;
+  const formatEntry = (c: AppliedExpiryChange) =>
+    `${c.label} (${formatDateDe(c.old_expires_at)} → ${formatDateDe(c.new_expires_at)})`;
+
+  const extended = changes.filter((c) => c.direction === 'extended').map(formatEntry);
+  const adjusted = changes.filter((c) => c.direction === 'adjusted').map(formatEntry);
+
+  const lines: string[] = [];
+  if (extended.length > 0) {
+    lines.push(`Verlängert: ${extended.join(', ')}`);
+  }
+  if (adjusted.length > 0) {
+    lines.push(`Ablaufdatum angepasst: ${adjusted.join(', ')}`);
+  }
+  return lines.join('\n');
+}
 
 interface InspectionRowWithMember {
   id: number;
@@ -119,24 +282,6 @@ export function createInspectionsRouter(
         throw new HttpError(400, 'Gültige member_id ist erforderlich');
       }
 
-      const member = db
-        .prepare(
-          'SELECT id, first_name, last_name, unit, card_issued_at, card_expires_at FROM members WHERE id = ?',
-        )
-        .get(memberId) as
-        | {
-            id: number;
-            first_name: string;
-            last_name: string;
-            unit: string | null;
-            card_issued_at: string | null;
-            card_expires_at: string | null;
-          }
-        | undefined;
-      if (!member) {
-        throw new HttpError(404, 'Kamerad nicht gefunden');
-      }
-
       const today = getTodayIsoDate();
       const inspectedAt =
         body.inspected_at !== undefined && String(body.inspected_at).trim()
@@ -159,165 +304,76 @@ export function createInspectionsRouter(
       const checkedFwLicense = Boolean(body.checked_fw_license);
       const checkedRestrictions = Boolean(body.checked_restrictions);
 
-      // Optional: Verlängerungen befristeter Führerscheinklassen & EU-Karte (4b)
-      const appliedClassRenewals: Array<{
-        license_class: LicenseClass;
-        old_expires_at: string;
-        new_expires_at: string;
-      }> = [];
-
-      if (body.license_renewals !== undefined && body.license_renewals !== null) {
-        if (!Array.isArray(body.license_renewals)) {
-          throw new HttpError(400, 'license_renewals muss ein Array sein');
-        }
-        const existingLicenses = db
-          .prepare(
-            'SELECT license_class, issued_at, expires_at FROM member_licenses WHERE member_id = ?',
-          )
-          .all(memberId) as Array<{
-          license_class: LicenseClass;
-          issued_at: string | null;
-          expires_at: string | null;
-        }>;
-        const licByClass = new Map(existingLicenses.map((l) => [l.license_class, l]));
-        const deduped = new Map<LicenseClass, string>();
-
-        for (const item of body.license_renewals) {
-          if (!item || typeof item !== 'object') {
-            throw new HttpError(400, 'Ungültiger Verlängerungs-Eintrag');
-          }
-          const obj = item as Record<string, unknown>;
-          const lc = String(obj.license_class ?? '').trim();
-          if (!VALID_CLASSES.has(lc)) {
-            throw new HttpError(400, `Unbekannte Führerscheinklasse: ${lc}`);
-          }
-          const newExpiresAt = String(obj.expires_at ?? '').trim();
-          if (!isValidIsoDate(newExpiresAt)) {
-            throw new HttpError(
-              400,
-              `Ablaufdatum (${lc}) hat kein gültiges Datum (YYYY-MM-DD)`,
-            );
-          }
-          deduped.set(lc as LicenseClass, newExpiresAt);
-        }
-
-        for (const [licenseClass, newExpiresAt] of deduped.entries()) {
-          const existingLic = licByClass.get(licenseClass);
-          if (!existingLic) {
-            throw new HttpError(
-              400,
-              `Kamerad besitzt die Führerscheinklasse ${licenseClass} nicht`,
-            );
-          }
-          if (!existingLic.expires_at) {
-            throw new HttpError(
-              400,
-              `Klasse ${licenseClass} ist unbefristet und kann hier nicht verlängert werden`,
-            );
-          }
-          if (existingLic.issued_at && newExpiresAt < existingLic.issued_at) {
-            throw new HttpError(
-              400,
-              `Ablaufdatum darf nicht vor dem Erteilungsdatum liegen (Klasse ${licenseClass})`,
-            );
-          }
-          if (newExpiresAt !== existingLic.expires_at) {
-            appliedClassRenewals.push({
-              license_class: licenseClass,
-              old_expires_at: existingLic.expires_at,
-              new_expires_at: newExpiresAt,
-            });
-          }
-        }
-      }
-
-      let appliedCardRenewal: { old_expires_at: string; new_expires_at: string } | null = null;
-      if (body.card_expires_at !== undefined && body.card_expires_at !== null) {
-        const newCardExpiresAt = String(body.card_expires_at).trim();
-        if (newCardExpiresAt) {
-          if (!isValidIsoDate(newCardExpiresAt)) {
-            throw new HttpError(
-              400,
-              'Karten-Ablaufdatum hat kein gültiges Datum (YYYY-MM-DD)',
-            );
-          }
-          if (!member.card_expires_at) {
-            throw new HttpError(
-              400,
-              'Für diesen Kameraden ist kein Karten-Ablaufdatum hinterlegt',
-            );
-          }
-          if (member.card_issued_at && newCardExpiresAt < member.card_issued_at) {
-            throw new HttpError(
-              400,
-              'Karten-Ablaufdatum darf nicht vor dem Ausstellungsdatum liegen',
-            );
-          }
-          if (newCardExpiresAt !== member.card_expires_at) {
-            appliedCardRenewal = {
-              old_expires_at: member.card_expires_at,
-              new_expires_at: newCardExpiresAt,
-            };
-          }
-        }
-      }
-
-      const renewalAuditItems: Array<{
-        target: string;
-        old_expires_at: string;
-        new_expires_at: string;
-      }> = [];
-      const renewalNoteParts: string[] = [];
-
-      for (const r of appliedClassRenewals) {
-        renewalAuditItems.push({
-          target: r.license_class,
-          old_expires_at: r.old_expires_at,
-          new_expires_at: r.new_expires_at,
-        });
-        renewalNoteParts.push(
-          `${LICENSE_CLASS_SHORT_LABELS[r.license_class]} (${formatDateDe(r.old_expires_at)} → ${formatDateDe(r.new_expires_at)})`,
-        );
-      }
-      if (appliedCardRenewal) {
-        renewalAuditItems.push({
-          target: 'EU_CARD',
-          old_expires_at: appliedCardRenewal.old_expires_at,
-          new_expires_at: appliedCardRenewal.new_expires_at,
-        });
-        renewalNoteParts.push(
-          `EU-Karte 4b (${formatDateDe(appliedCardRenewal.old_expires_at)} → ${formatDateDe(appliedCardRenewal.new_expires_at)})`,
-        );
-      }
-
-      const notesRaw = body.notes !== undefined && body.notes !== null ? String(body.notes).trim() : '';
-      const renewalSummary =
-        renewalNoteParts.length > 0 ? `Verlängert: ${renewalNoteParts.join(', ')}` : null;
-      const notes =
-        notesRaw && renewalSummary
-          ? `${notesRaw}\n${renewalSummary}`
-          : notesRaw || renewalSummary || null;
+      const parsedRenewals = parseLicenseRenewalsInput(body.license_renewals);
+      const parsedCardExpiry = parseCardExpiryInput(body.card_expires_at);
+      const notesRaw =
+        body.notes !== undefined && body.notes !== null ? String(body.notes).trim() : '';
       const now = new Date().toISOString();
 
       let createdId = 0;
       db.exec('BEGIN IMMEDIATE');
       try {
-        if (appliedClassRenewals.length > 0) {
+        const member = db
+          .prepare(
+            'SELECT id, first_name, last_name, unit, card_issued_at, card_expires_at FROM members WHERE id = ?',
+          )
+          .get(memberId) as unknown as MemberRenewalRow | undefined;
+        if (!member) {
+          throw new HttpError(404, 'Kamerad nicht gefunden');
+        }
+
+        const existingLicenses =
+          parsedRenewals.length > 0
+            ? (db
+                .prepare(
+                  'SELECT license_class, issued_at, expires_at FROM member_licenses WHERE member_id = ?',
+                )
+                .all(memberId) as unknown as MemberLicenseRow[])
+            : [];
+
+        const appliedChanges = resolveExpiryChanges(
+          member,
+          existingLicenses,
+          parsedRenewals,
+          parsedCardExpiry,
+        );
+
+        const renewalSummary = formatExpiryChangesSummary(appliedChanges);
+        const notes =
+          notesRaw && renewalSummary
+            ? `${notesRaw}\n${renewalSummary}`
+            : notesRaw || renewalSummary || null;
+
+        const licenseChanges = appliedChanges.filter((c) => c.kind === 'license');
+        const cardChange = appliedChanges.find((c) => c.kind === 'card') ?? null;
+
+        if (licenseChanges.length > 0) {
           const updateLicStmt = db.prepare(
             'UPDATE member_licenses SET expires_at = ? WHERE member_id = ? AND license_class = ?',
           );
-          for (const r of appliedClassRenewals) {
-            updateLicStmt.run(r.new_expires_at, memberId, r.license_class);
+          for (const change of licenseChanges) {
+            const resUpdate = updateLicStmt.run(
+              change.new_expires_at,
+              memberId,
+              change.license_class!,
+            );
+            if (Number(resUpdate.changes) === 0) {
+              throw new HttpError(
+                409,
+                `Führerscheinklasse ${change.license_class} konnte nicht aktualisiert werden`,
+              );
+            }
           }
         }
 
-        if (appliedCardRenewal) {
-          db.prepare('UPDATE members SET card_expires_at = ?, updated_at = ? WHERE id = ?').run(
-            appliedCardRenewal.new_expires_at,
-            now,
-            memberId,
-          );
-        } else if (appliedClassRenewals.length > 0) {
+        if (cardChange) {
+          const resCard = db
+            .prepare('UPDATE members SET card_expires_at = ?, updated_at = ? WHERE id = ?')
+            .run(cardChange.new_expires_at, now, memberId);
+          if (Number(resCard.changes) === 0) {
+            throw new HttpError(404, 'Kamerad nicht gefunden');
+          }
+        } else if (licenseChanges.length > 0) {
           db.prepare('UPDATE members SET updated_at = ? WHERE id = ?').run(now, memberId);
         }
 
@@ -342,6 +398,13 @@ export function createInspectionsRouter(
           );
 
         createdId = Number(insertRes.lastInsertRowid);
+        const auditRenewals = appliedChanges.map((c) => ({
+          target: c.target,
+          old_expires_at: c.old_expires_at,
+          new_expires_at: c.new_expires_at,
+          direction: c.direction,
+        }));
+
         writeAuditLog(db, {
           actorUserId: req.user!.id,
           actorName: req.user!.display_name,
@@ -355,20 +418,21 @@ export function createInspectionsRouter(
             checked_eu_card: checkedEuCard,
             checked_fw_license: checkedFwLicense,
             checked_restrictions: checkedRestrictions,
-            ...(renewalAuditItems.length > 0 ? { renewals: renewalAuditItems } : {}),
+            ...(auditRenewals.length > 0 ? { renewals: auditRenewals } : {}),
           },
         });
 
-        if (renewalAuditItems.length > 0) {
+        if (auditRenewals.length > 0) {
+          const hasOnlyAdjustments = appliedChanges.every((c) => c.direction === 'adjusted');
           writeAuditLog(db, {
             actorUserId: req.user!.id,
             actorName: req.user!.display_name,
-            action: 'renew_licenses',
+            action: hasOnlyAdjustments ? 'adjust_license_expiry' : 'renew_licenses',
             entityType: 'member',
             entityId: memberId,
             details: {
               inspection_id: createdId,
-              renewals: renewalAuditItems,
+              renewals: auditRenewals,
             },
           });
         }

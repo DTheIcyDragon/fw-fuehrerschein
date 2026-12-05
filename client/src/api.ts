@@ -1,12 +1,11 @@
 import type {
   AppSettingsPublic,
   AuditLogEntry,
+  CreateInspectionInput,
   EvaluatedMember,
   EvaluatedVehicle,
   FederalStateCode,
   Inspection,
-  InspectionLicenseRenewal,
-  InspectionResult,
   LicenseClass,
   MailProvider,
   MemberLicense,
@@ -294,17 +293,7 @@ export const api = {
     from?: string;
     to?: string;
   }) => request<Inspection[]>(`/api/inspections${buildQuery(filters ?? {})}`),
-  createInspection: (payload: {
-    member_id: number;
-    inspected_at: string;
-    result: InspectionResult;
-    notes: string | null;
-    checked_eu_card?: boolean;
-    checked_fw_license?: boolean;
-    checked_restrictions?: boolean;
-    license_renewals?: InspectionLicenseRenewal[];
-    card_expires_at?: string;
-  }) =>
+  createInspection: (payload: CreateInspectionInput) =>
     request<Inspection>('/api/inspections', {
       method: 'POST',
       body: JSON.stringify(payload),

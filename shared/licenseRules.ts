@@ -39,6 +39,12 @@ export const FW_LICENSE_CLASSES: LicenseClass[] = ['FW_475', 'FW_750'];
 
 export const ALL_LICENSE_CLASSES: LicenseClass[] = [...EU_LICENSE_CLASSES, ...FW_LICENSE_CLASSES];
 
+const ALL_LICENSE_CLASS_SET = new Set<string>(ALL_LICENSE_CLASSES);
+
+export function isLicenseClass(value: string): value is LicenseClass {
+  return ALL_LICENSE_CLASS_SET.has(value);
+}
+
 export const LICENSE_CLASS_LABELS: Record<LicenseClass, string> = {
   AM: 'AM (Kleinkrafträder)',
   A1: 'A1 (Leichtkrafträder)',
